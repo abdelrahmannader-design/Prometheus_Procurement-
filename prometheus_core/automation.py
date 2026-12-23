@@ -92,6 +92,7 @@ def fingerprint(facts, dates):
     """What makes a second brief on the same day worthwhile: a new report or a changed direction or book."""
     return {"directions": {b: v["direction"] for b, v in facts["boards"].items()},
             "unpriced": {b: round(v["unpriced"]) for b, v in facts["boards"].items()},
+            "contracts": {i: v["action"] for i, v in facts.get("contracts", {}).items()},
             "reports": {k: str(v) for k, v in sorted(dates.items()) if v}}
 
 
