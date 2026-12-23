@@ -116,7 +116,7 @@ def stock_watch(model):
         g["stock_mt"] += o.get("available_mt") or 0.0
         out = o.get("outstanding_mt") or 0.0
         if out > 1e-6:
-            eta = _d(c.get("delivery_date") or c.get("storage_start"))
+            eta = _d(c.get("rest_due") if c.get("received_mt") else c.get("delivery_date") or c.get("storage_start"))
             if eta and eta >= as_of:
                 g["arrivals"].append({"date": eta.isoformat(), "mt": out, "contract": o["contract"]})
             else:
@@ -261,7 +261,7 @@ def pipeline(model):
         form4 = "Recorded" if (c.get("form4_fx") or cur.get("form4")) else ("n/a (SBM)" if c["base"] == "SBM" else "Pending")
         cif, fx = _n(cur.get("cif")) or _n(c.get("cif_usd_mt")), _n(cur.get("fx")) or _n(c.get("fx"))
         qty = _n(c.get("qty_mt")) or 0.0
-        eta = c.get("delivery_date") or c.get("storage_start") or ""
+        eta = (c.get("rest_due") if c.get("received_mt") and out > 1e-6 else c.get("delivery_date") or c.get("storage_start")) or ""
         rows.append({"contract_id": c["id"], "contract": c.get("contract", ""), "supplier": c.get("supplier", ""),
                      "commodity": c.get("commodity", ""), "base": c["base"], "origin": c.get("origin", ""), "stage": stage,
                      "priced": priced, "form4": form4, "qty_mt": qty, "outstanding_mt": out, "stock_mt": stock,

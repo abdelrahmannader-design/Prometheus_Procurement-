@@ -225,7 +225,8 @@ def fifo_consumption_dates(draws, lots, today, basis=""):
     Returns {contract id: {first, last, used_mt (by today), qty, finished, first_projected, last_projected,
     basis}}; ``last`` is '' when the walk ends before the contract is used up."""
     today = str(today)[:10]
-    qty = {str(l.get("lot_id"))[9:]: float(l.get("original_mt") or 0.0) for l in lots or []
+    # contract_mt: the whole contract when only part of it has arrived, so a part used up is not "finished"
+    qty = {str(l.get("lot_id"))[9:]: float(l.get("contract_mt") or l.get("original_mt") or 0.0) for l in lots or []
            if str(l.get("lot_id") or "").startswith("CONTRACT-")}
     landed = {str(l.get("lot_id"))[9:]: str(l.get("delivery_date") or "")[:10] for l in lots or []
               if str(l.get("lot_id") or "").startswith("CONTRACT-")}

@@ -72,6 +72,13 @@ def _fixed_cbot(lots, cif, factor, premium):
     return None
 
 
+def _used(c) -> float:
+    """Tonnes of a received contract no longer in stock. A physical count can clear tonnes that have no
+    consumption day; they are gone all the same, so stock on these sheets is always the app's stock."""
+    used, got, left = (to_float(c.get(k), None) for k in ("consumed_mt", "delivered_mt", "available_mt"))
+    return max(used or 0.0, got - left) if got and left is not None else used or 0.0
+
+
 def position_rows(open_rows, base="CORN", receipts=None, lots=None, final_cif=None, factor=0.3937):
     """Rows for the sheet from the management model's open contracts.
 
@@ -97,7 +104,7 @@ def position_rows(open_rows, base="CORN", receipts=None, lots=None, final_cif=No
             "contract_id": cid, "contract": o.get("contract") or cid, "supplier": o.get("supplier") or "",
             "origin": origin, "total": total,
             "received": to_float(o.get("delivered_mt"), 0.0) or 0.0,
-            "used": to_float(o.get("consumed_mt"), 0.0) or 0.0,
+            "used": _used(o),
             "port": 0.0, "priced": priced, "premium": premium, "futures": o.get("futures") or "",
             "fixed_cbot": _fixed_cbot(cl, final_cif.get(cid), factor, premium) if priced > 0 else None,
             "receiving_date": recv, "receiving_end": str(rv.get("receiving_end") or o.get("receiving_end") or "")[:10],
@@ -148,7 +155,7 @@ def closed_rows(contracts, base="CORN", closed_dates=None, lots=None, as_of=None
             "origin": comm.upper().split("-")[1] if "-" in comm else ORIGIN_CODE.get(str(c.get("origin") or "").upper(), ""),
             "total": to_float(c.get("qty_mt"), 0.0) or 0.0,
             "received": to_float(c.get("delivered_mt"), 0.0) or 0.0,
-            "used": to_float(c.get("consumed_mt"), 0.0) or 0.0,
+            "used": _used(c),
             "premium": prem, "futures": (c.get("contract_month") or {}).get("code") if isinstance(c.get("contract_month"), dict)
             else (c.get("futures_month") or ""),
             "fx_contract": to_float(c.get("fx"), None) if str(c.get("fx_basis") or "").lower().startswith("form 4") else None,
@@ -197,11 +204,29 @@ def label(r) -> str:
     return f"{r['supplier']} ( {kt} K mt ) {r['origin']}{prem}".strip()
 
 
+def part_text(r) -> str:
+    """' · 2,000 of 4,000 MT in' for a part-received contract, else ''."""
+    got, total = to_float(r.get("received"), 0.0) or 0.0, to_float(r.get("total"), 0.0) or 0.0
+    return f" · {got:,.0f} of {total:,.0f} MT in" if 0.5 < got < total - 0.5 else ""
+
+
+def date_the_rest(rows, due, as_of) -> None:
+    """Arrival date of the rest of each part-received contract: its receiving end while that is ahead
+    (``due``: {contract_id: ISO date}); without one the sheet asks for the date instead of guessing it."""
+    for r in rows:
+        if not part_text(r):
+            continue
+        day = str(due.get(r["contract_id"]) or "")[:10]
+        r["eta"] = dt.date.fromisoformat(day) if day and day > as_of.isoformat() else None
+        r["rest_note"] = ("rest of the contract, on its receiving end" if r["eta"] else
+                          "rest of a part-received contract: enter the expected date")
+
+
 def delivery_text(r, as_of: dt.date | None = None) -> str:
     bits = [r["vessel"]] if r["vessel"] else []
     if r["receiving_date"]:
         end = r.get("receiving_end") or ""
-        bits.append("received " + r["receiving_date"] + (f" → {end}" if end else " → end not entered"))
+        bits.append("received " + r["receiving_date"] + (f" → {end}" if end else " → end not entered") + part_text(r))
     else:
         bits.append(r["shipment"] or "not received yet")
     return " · ".join(bits)
@@ -541,6 +566,8 @@ def write_position_sheet(wb, rows, *, as_of, factor=0.3937, fx=None, cbot=None, 
 
     # ── 2 · cover: arrivals, summary, day-by-day table, chart ──
     for r_ in arrive:
+        if r_.get("rest_note"):
+            r_["_eta_note"] = r_["rest_note"]
         if r_.get("eta") is None and not r_.get("_eta_note"):
             r_["eta"], r_["_eta_note"] = eta_from_text(r_.get("shipment"), as_of)
     bar(C_BAR, "2 · Cover — stock today plus arrivals against consumption")
@@ -1008,7 +1035,7 @@ def write_inventory_sheet(wb, rows, *, as_of, factor=0.3937, fx_now=None, title=
         lot_rows = list(range(cr + 1, cr + 1 + len(lots)))
         put(cr, 1, label(row), bold=True, fill=band)
         when = ((f"received {short(row['receiving_date'])}"
-                 + (f" → {short(row['receiving_end'])}" if row.get("receiving_end") else " → end not entered"))
+                 + (f" → {short(row['receiving_end'])}" if row.get("receiving_end") else " → end not entered") + part_text(row))
                 if row.get("receiving_date") else (row.get("shipment") or "not received yet"))
         put(cr, 2, f"{row['contract']}  ·  " + (f"{row['vessel']} · " if row.get("vessel") else "") + when
                    + (f"  ·  closed {short(row['closed'])}" if is_closed else ""), fill=band)

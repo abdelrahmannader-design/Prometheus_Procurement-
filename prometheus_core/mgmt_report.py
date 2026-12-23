@@ -697,9 +697,15 @@ def build(inp, **overrides):
             receipt = f"Not yet delivered (due {c.get('delivery_date')})"
         else:
             receipt = "Unverified — no storage start or receipt"
-        received = c.get("receipt_logged") or storage is not None
+        # What the user entered as received so far; None: the whole contract, as recorded above.
+        got = _n(c.get("received_mt"))
+        partly = got is not None and got < qty - 1e-6
+        received = (c.get("receipt_logged") or storage is not None) and not (partly and got <= 1e-6)
         if dl is None and not received:
             delivered, delivery, verified = 0.0, "No delivery date — reconcile", False
+        elif partly:
+            delivered, verified = got, bool(received)
+            delivery = f"Partly received — {got:,.0f} of {qty:,.0f} MT" if received else "Nothing received yet"
         elif received:
             delivered, delivery, verified = qty, f"Delivered — {receipt.lower()}", True
         elif consumed_all > 1e-6:

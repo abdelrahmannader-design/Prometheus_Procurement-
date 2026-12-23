@@ -106,6 +106,29 @@ def _layer_from_lot(lot):
     return row
 
 
+def _split_arrivals(lot):
+    """A lot received in parts (``arrivals``: [{date, mt}]) as one lot per arrival, all under its lot_id."""
+    if lot.get("arrivals") is None:
+        return [lot]
+    rest = {k: v for k, v in lot.items() if k not in ("arrivals", "original_mt", "qty_mt", "remaining_mt", "consumed_mt")}
+    return [dict(rest, delivery_date=a["date"], original_mt=a["mt"], in_parts=True) for a in lot["arrivals"]]
+
+
+def _join_arrivals(layers):
+    """The parts of each part-received lot added up again: one layer, dated by its first arrival."""
+    out, seen = [], {}
+    for x in layers:
+        first = seen.get(x.get("lot_id")) if x.get("in_parts") else None
+        if first is None:
+            out.append(x)
+            if x.get("in_parts"):
+                seen[x.get("lot_id")] = x
+            continue
+        for k in ("original_mt", "remaining_mt", "consumed_mt"):
+            first[k] = (_to_float(first.get(k), 0.0) or 0.0) + (_to_float(x.get(k), 0.0) or 0.0)
+    return out
+
+
 def _rate_by_base(consumption_rates):
     out = {}
     for key, value in (consumption_rates or {}).items():
@@ -192,6 +215,8 @@ def build_daily_fifo_inventory(lots, events=None, consumption_rates=None, as_of=
         Contract/receipt lots. Each row should provide delivery_date,
         commodity/base_commodity, original_mt and (ideally) cost_egp_mt.
         Future-dated lots are returned as inbound, not current inventory.
+        A lot received in parts carries ``arrivals`` [{date, mt}] instead of
+        landing whole on its delivery_date.
     events:
         Consumption log rows. Physical counts use is_adjustment=True and
         adjusted_qty. Non-adjustment received_mt is only treated as a receipt
@@ -219,7 +244,7 @@ def build_daily_fifo_inventory(lots, events=None, consumption_rates=None, as_of=
     as_of_d = _date(as_of) or dt.date.today()
     as_of_s = as_of_d.isoformat()
     events = [dict(e) for e in (events or []) if isinstance(e, dict)]
-    prepared_lots = [_layer_from_lot(x) for x in (lots or []) if isinstance(x, dict)]
+    prepared_lots = [_layer_from_lot(p) for x in (lots or []) if isinstance(x, dict) for p in _split_arrivals(x)]
 
     bases = {x["base_commodity"] for x in prepared_lots}
     bases.update(base_commodity(e.get("commodity")) for e in events if e.get("commodity"))
@@ -416,6 +441,7 @@ def build_daily_fifo_inventory(lots, events=None, consumption_rates=None, as_of=
                     layers.append(_layer_from_lot(x))
 
         layers.sort(key=lambda x: (x.get("delivery_date") or "9999-12-31", x.get("contract_id") or "", x.get("lot_id") or ""))
+        layers = _join_arrivals(layers)
         remaining_layers = [x for x in layers if (_to_float(x.get("remaining_mt"), 0.0) or 0.0) > 1e-6]
         remaining_qty = sum(_to_float(x.get("remaining_mt"), 0.0) or 0.0 for x in remaining_layers)
         known_cost_qty = sum((_to_float(x.get("remaining_mt"), 0.0) or 0.0)

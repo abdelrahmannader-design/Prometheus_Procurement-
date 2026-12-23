@@ -241,3 +241,11 @@ def test_deadline_box_names_the_month_of_the_contract_due_first(month, text):
     write_position_sheet(wb, position_rows([row]), as_of=dt.date(2026, 11, 17), fx=53.5, cbot=441, rate=500)
     texts = [c.value for r in wb[SHEET].iter_rows(max_row=8) for c in r if isinstance(c.value, str)]
     assert f"Days left to fix CBOT on {text}" in texts
+
+
+def test_tonnes_cleared_by_a_stock_count_are_not_shown_as_stock():
+    row = dict(_open("C1", "TEST-1", qty=1000.0, used=300.0), available_mt=550.0)      # the count cleared 150 MT more
+    (r,) = position_rows([row])
+    assert r["received"] - r["used"] == 550
+    out = write_position_sheet(openpyxl.Workbook(), [r], as_of=dt.date(2026, 11, 17), fx=53.5, cbot=441, rate=500)
+    assert out["stock_mt"] == 550
