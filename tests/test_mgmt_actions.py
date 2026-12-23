@@ -249,7 +249,8 @@ class PeriodicReportTests(unittest.TestCase):
         self.assertEqual(r["futures"][:3], "DEC")
         fnd = dt.date.fromisoformat(r["first_notice"])
         self.assertEqual((fnd.month, fnd.day <= 30), (11, True))
-        self.assertEqual(r["days_to_fnd"], (fnd - dt.date(2026, 10, 4)).days)
+        self.assertEqual(r["price_by"], r["first_notice"])
+        self.assertEqual(r["days_left"], (fnd - dt.date(2026, 10, 4)).days)
         self.assertAlmostEqual(r["egp_per_10"], 10 * 0.3937 * r["fx"] * r["unpriced_mt"])
         self.assertNotIn("C1", [x["contract_id"] for x in rows])   # priced contracts are not listed
 

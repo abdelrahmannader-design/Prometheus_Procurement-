@@ -72,8 +72,11 @@ def pricing_deadlines(model):
             continue
         cm = c.get("contract_month") or {}
         fnd = first_notice_day(cm["year"], cm["month"]) if cm.get("year") and cm.get("month") else None
-        days = (fnd - as_of).days if fnd else None
-        status = ("No futures month" if fnd is None else "PAST first notice — confirm the roll" if days < 0
+        by = c.get("price_by") or {}
+        due = _d(by.get("date")) or fnd
+        own = by.get("kind") == "Deadline"
+        days = (due - as_of).days if due else None
+        status = ("No futures month" if due is None else ("PAST the last pricing date" if own else "PAST first notice — confirm the roll") if days < 0
                   else "URGENT" if days <= URGENT_DAYS else "Soon" if days <= SOON_DAYS else "OK")
         qty = _n(c.get("qty_mt")) or 0.0
         lots = sum(_n(x.get("qty_mt")) or 0.0 for x in c.get("lots") or [] if _n(x.get("cbot")) is not None)
@@ -90,7 +93,8 @@ def pricing_deadlines(model):
         rows.append({"contract_id": c["id"], "contract": c.get("contract", ""), "supplier": c.get("supplier", ""),
                      "commodity": c.get("commodity", ""), "base": c["base"], "unit": UNITS.get(c["base"], ""),
                      "futures": cm.get("code") or c.get("futures_month", ""), "first_notice": fnd.isoformat() if fnd else "",
-                     "last_trade": cm.get("last_trade", ""), "days_to_fnd": days, "status": status,
+                     "last_trade": cm.get("last_trade", ""), "price_by": due.isoformat() if due else "", "basis": by.get("basis") or ("first notice day" if fnd else ""),
+                     "days_left": days, "status": status,
                      "qty_mt": qty, "unpriced_mt": unpriced, "consumed_mt": _n(c.get("consumed_mt")) or 0.0,
                      "premium": _n(c.get("premium")), "live_cbot": live, "cbot_time": (o or {}).get("latest_cbot_date") or cur.get("cbot_date", ""),
                      "cif_now": ((live + _n(c.get("premium"))) * fac) if None not in (live, _n(c.get("premium")), fac) else None,
@@ -98,7 +102,7 @@ def pricing_deadlines(model):
                      "low30": lo, "high30": hi, "pos30": pos,
                      "egp_per_10": 10 * fac * fx * unpriced if None not in (fac, fx) else None,
                      "fix_at": a.get("cbot_below"), "protect_at": a.get("cbot_above"), "alert": a.get("status", "")})
-    rows.sort(key=lambda r: (r["days_to_fnd"] if r["days_to_fnd"] is not None else 99999, r["contract"]))
+    rows.sort(key=lambda r: (r["days_left"] if r["days_left"] is not None else 99999, r["contract"]))
     return rows
 
 
@@ -458,22 +462,22 @@ SIGNED2 = "+#,##0.00;-#,##0.00"
 def write_pricing_deadlines_excel(model, path):
     rows = pricing_deadlines(model)
     tone = lambda v: "bad" if isinstance(v, str) and (v.startswith("URGENT") or v.startswith("PAST")) else ("warn" if v == "Soon" else None)
-    data = [[r["status"], r["days_to_fnd"], r["first_notice"], r["futures"], r["contract"], r["supplier"], r["commodity"], r["unpriced_mt"],
+    data = [[r["status"], r["days_left"], r["price_by"], r["futures"], r["contract"], r["supplier"], r["commodity"], r["unpriced_mt"],
              r["consumed_mt"], r["premium"], r["live_cbot"], r["low30"], r["high30"], r["pos30"], r["cif_now"], r["be_cbot"], r["headroom"],
-             r["egp_per_10"], r["fix_at"], r["protect_at"], r["alert"], r["last_trade"]] for r in rows]
+             r["egp_per_10"], r["fix_at"], r["protect_at"], r["alert"], r["last_trade"], r["basis"]] for r in rows]
     tot = [len(data)] if data else []
     if data:
         data.append(["Total", None, "", "", f"{len(rows)} contracts", "", "", sum(r["unpriced_mt"] for r in rows), sum(r["consumed_mt"] for r in rows),
-                     None, None, None, None, None, None, None, None, sum(r["egp_per_10"] or 0 for r in rows), None, None, "", ""])
-    note = (f"Contracts not priced yet, soonest deadline first. First notice day = last business day before the futures month; "
-            f"price (or roll) before it. URGENT ≤ {URGENT_DAYS} days, Soon ≤ {SOON_DAYS} days. 30-day position: 0% = at the 30-day low, "
+                     None, None, None, None, None, None, None, None, sum(r["egp_per_10"] or 0 for r in rows), None, None, "", "", ""])
+    note = (f"Contracts not priced yet, soonest deadline first. Price by = the contract's own last pricing date, "
+            f"or first notice day when that is earlier or the only date known (last column). URGENT ≤ {URGENT_DAYS} days, Soon ≤ {SOON_DAYS} days. 30-day position: 0% = at the 30-day low, "
             "100% = at the high. Break-even / headroom against today's local price (incl. transport when known). "
             "EGP per 10 ¢ = what a 10 ¢/bu (10 $/st for SBM) CBOT move changes the cost of the tonnes not priced.")
     return _xl(path, model.get("as_of"), [("Pricing Deadlines", note,
-        ["Status", "Days to first notice", "First notice day", "Futures", "Contract", "Supplier", "Commodity", "Not priced MT",
+        ["Status", "Days left", "Price by", "Futures", "Contract", "Supplier", "Commodity", "Not priced MT",
          "of which consumed", "Premium", "Live CBOT", "30-day low", "30-day high", "30-day position %", "CIF now $/MT",
-         "Break-even CBOT", "Headroom", "EGP per 10 ¢", "Alert: fix at ≤", "Alert: protect ≥", "Alert status", "Last trade day"],
-        data, [14, 10, 12, 9, 22, 16, 11, 11, 11, 9, 10, 10, 10, 10, 11, 11, 10, 14, 11, 11, 12, 12],
+         "Break-even CBOT", "Headroom", "EGP per 10 ¢", "Alert: fix at ≤", "Alert: protect ≥", "Alert status", "Last trade day", "Where the date comes from"],
+        data, [14, 10, 12, 9, 22, 16, 11, 11, 11, 9, 10, 10, 10, 10, 11, 11, 10, 14, 11, 11, 12, 12, 44],
         {2: "0", 8: "#,##0", 9: "#,##0", 10: "#,##0.00", 11: "#,##0.00", 12: "#,##0.00", 13: "#,##0.00", 14: "0", 15: "#,##0.00",
          16: "#,##0.00", 17: SIGNED2, 18: "#,##0", 19: "#,##0.00", 20: "#,##0.00"}, set(tot), {1: tone})])
 
@@ -630,8 +634,8 @@ def weekly_email_summary(model, history=None):
     lines += ["", "LOCAL vs OUR PREMIUM (local-equivalent premium now, ours, gap)"] + [
         f"  {t['code']}: {_f(t['now'], 1)} vs {_f(t['ref_premium'], 1)} → {_f(t['gap_now'], 1, True)}" for t in w["premium_trend"]]
     if urgent:
-        lines += ["", f"PRICING DEADLINES: {sum(r['unpriced_mt'] for r in urgent):,.0f} MT not priced, first notice "
-                      f"{urgent[0]['first_notice']} ({urgent[0]['days_to_fnd']} days)"]
+        lines += ["", f"PRICING DEADLINES: {sum(r['unpriced_mt'] for r in urgent):,.0f} MT not priced, first date "
+                      f"{urgent[0]['price_by']} ({urgent[0]['days_left']} days)"]
     if risks:
         lines += ["", "STOCK RISKS"] + [f"  {r['code']}: {r['status']}" for r in risks]
     act = (f"{a['open']} open · {a['new']} new · {a['fixed']} fixed since last week" if a["previous"]
@@ -643,8 +647,8 @@ def weekly_email_summary(model, history=None):
               f"<b>EGP {tot('saving'):+,.0f}</b> (previous {tot('saving_prev'):+,.0f}).</p>")
     if urgent:
         hh.append(f'<p style="background:#fff4d6;padding:8px;border-radius:4px"><b>Pricing deadline:</b> '
-                  f"{sum(r['unpriced_mt'] for r in urgent):,.0f} MT not priced, first notice day {esc(urgent[0]['first_notice'])} "
-                  f"({urgent[0]['days_to_fnd']} days). CBOT {_f(urgent[0]['live_cbot'], 2)} — "
+                  f"{sum(r['unpriced_mt'] for r in urgent):,.0f} MT not priced, first date {esc(urgent[0]['price_by'])} "
+                  f"({urgent[0]['days_left']} days). CBOT {_f(urgent[0]['live_cbot'], 2)} — "
                   f"{_f(urgent[0]['pos30'], 0)}% of its 30-day range.</p>")
     for r in risks:
         hh.append(f'<p style="background:#fdecee;color:#B00020;padding:8px;border-radius:4px"><b>{esc(r["code"])}:</b> {esc(r["status"])}</p>')

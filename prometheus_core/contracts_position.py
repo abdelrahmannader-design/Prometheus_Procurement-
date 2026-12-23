@@ -413,12 +413,14 @@ def write_position_sheet(wb, rows, *, as_of, factor=0.3937, fx=None, cbot=None, 
     for r_, a in zip(rows, allocs):
         r_["_a"] = a
         r_["_unpriced"] = a["open_way"] + a["short_delivered"]
-        r_["_fnd"] = first_notice_day(r_["futures"]) if r_["_unpriced"] > 0 else None
+        by = r_.get("price_by") or {}            # the contract's own last pricing date (prometheus_core.price_by)
+        r_["_fnd"] = (by.get("date") or first_notice_day(r_["futures"])) if r_["_unpriced"] > 0 else None
+        r_["_basis"] = by.get("basis") or ("first notice day" if r_["_fnd"] else "")
 
     # ── layout ──
     todo = sorted([r for r in rows if r["_unpriced"] > 0.5],
-                  key=lambda r: (-(r["_a"]["sold_short"] > 0.5), -(r["_a"]["wh_short"] + r["_a"]["port_short"] > 0.5),
-                                 r["_fnd"] or dt.date.max, r["receiving_date"] or "9999"))
+                  key=lambda r: (r["_fnd"] or dt.date.max, -(r["_a"]["sold_short"] > 0.5),
+                                 -(r["_a"]["wh_short"] + r["_a"]["port_short"] > 0.5), r["receiving_date"] or "9999"))
     arrive = [r for r in rows if r["_a"]["open_way"] + r["_a"]["long_way"] > 0.5]
     T_BAR, T_H, T0 = 12, 13, 14                # to-do bar, header, first row (settings box sits in R5:U10)
     T_TOT = T0 + max(len(todo), 1)
@@ -641,14 +643,15 @@ def write_position_sheet(wb, rows, *, as_of, factor=0.3937, fx=None, cbot=None, 
     ws.add_chart(chart, f"G{C_BAR + 1}")
 
     # ── 1 · pricing to-do ──
-    bar(T_BAR, "1 · Pricing to-do — unpriced tonnes, most urgent first (used before priced is the most exposed)")
+    bar(T_BAR, "1 · Pricing to-do — unpriced tonnes, earliest last pricing date first (then used before priced)")
     heads = ["Supplier", "Contract", "Why now", "MT to price", "of which used", "in stock", "on the way",
              "Premium ¢/bu", "Prem. + disch. ¢/bu", "CIF now $/MT", "Own after excl. freight EGP/MT", "Local now excl. transport EGP/MT",
-             "Saving now EGP/MT", "Saving on these MT, EGP", "1 ¢/bu move, EGP", "Trading days to FND"]
+             "Saving now EGP/MT", "Saving on these MT, EGP", "1 ¢/bu move, EGP", "Trading days left"]
     for c, text in enumerate(heads, start=1):
         put(T_H, c, text, bold=True, color="FFFFFF", fill=SLATE, align="center", wrap=True)
-    for c, text in zip(range(18, 24), ("Discharge EGP/MT", "Clearance EGP/MT", "Freight EGP/MT (not included)",
-                                       "Local excl. transport EGP/MT", "First notice day", "Contract FX (Form 4)")):
+    for c, text in zip(range(18, 25), ("Discharge EGP/MT", "Clearance EGP/MT", "Freight EGP/MT (not included)",
+                                       "Local excl. transport EGP/MT", "Price by", "Contract FX (Form 4)",
+                                       "Where the price-by date comes from")):
         put(T_H, c, text, bold=True, fill=INPUT, align="center", wrap=True)
     ws.row_dimensions[T_H].height = 44
     min_days, sav_tot, todo_vals, cent_egp = None, 0.0, [], 0.0
@@ -672,6 +675,7 @@ def write_position_sheet(wb, rows, *, as_of, factor=0.3937, fx=None, cbot=None, 
             put(r, c, v, F2, fill=INPUT)
         put(r, 22, r_["_fnd"], DF, fill=INPUT)
         put(r, 23, r_.get("fx_contract"), "0.0000", fill=INPUT)
+        put(r, 24, r_["_basis"], fill=INPUT)
         fxe = r_.get("fx_contract") or fxv                     # the contract's Form 4 rate, else FX now
         FXE = f"IF(ISNUMBER(W{r}),W{r},{S_FX})"
         pd = prem + (disc or 0) / fxe / cv if prem is not None and fxe and cv else None
@@ -687,7 +691,7 @@ def write_position_sheet(wb, rows, *, as_of, factor=0.3937, fx=None, cbot=None, 
         fml(r, 15, f"=D{r}*{S_CONV}*{FXE}", mt * cv * fxe, F0, fill=band)
         cent_egp += mt * cv * fxe
         days = trading_days(as_of, r_["_fnd"], hol) if r_["_fnd"] else None
-        fml(r, 16, f'=IF(ISNUMBER(V{r}),NETWORKDAYS({S_AS},V{r},{HOL}),"")', days, "0", bold=True, fill=band,
+        fml(r, 16, f'=IF(ISNUMBER(V{r}),IF(V{r}<{S_AS},0,NETWORKDAYS({S_AS},V{r},{HOL})),"")', days, "0", bold=True, fill=band,
             align="center")
         if days is not None:
             min_days = days if min_days is None else min(min_days, days)
@@ -732,8 +736,9 @@ def write_position_sheet(wb, rows, *, as_of, factor=0.3937, fx=None, cbot=None, 
         ((2, 3), "Already used, not priced", f"=M{Y_TOT}", tot[13], '#,##0" MT"',
          None, "used before its CBOT was fixed: price these first", RED),
         ((4, 7), due_txt, f"=P{T_TOT}", min_days, "0",
-         f'=IF(COUNT(V{T0}:V{TL})=0,"",\"first notice day \"&TEXT(MIN(V{T0}:V{TL}),"yyyy-mm-dd"))',
-         f"first notice day {fnd_min.isoformat()}" if fnd_min else "", AMBER),
+         f'=IF(COUNT(V{T0}:V{TL})=0,"",\"price by \"&TEXT(MIN(V{T0}:V{TL}),"yyyy-mm-dd")&\" · \"&TEXT(SUMIF(V{T0}:V{TL},MIN(V{T0}:V{TL}),D{T0}:D{TL}),"#,##0")&\" MT\")',
+         (f"price by {fnd_min.isoformat()} · "
+          f"{sum(m for m, r in zip(todo_vals, todo) if r['_fnd'] == fnd_min):,.0f} MT") if fnd_min else "", AMBER),
         ((8, 11), "Cost of each 1 ¢/bu CBOT move", f"=O{T_TOT}", cent_egp, '#,##0" EGP"',
          f'=TEXT({UNP}*{S_CONV},"#,##0")&" USD on the unpriced tonnes"', f"{unpriced * cv:,.0f} USD on the unpriced tonnes",
          NAVY),
@@ -769,13 +774,16 @@ def write_position_sheet(wb, rows, *, as_of, factor=0.3937, fx=None, cbot=None, 
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 0
     ws.print_area = f"A1:P{D_LAST}"
+    for r_ in todo:
+        r_["_due"] = r_["_fnd"]
     for r_ in rows:
-        for k in ("_a", "_unpriced", "_fnd", "_eta_note"):
+        for k in ("_a", "_unpriced", "_fnd", "_basis", "_eta_note"):
             r_.pop(k, None)
     return {"cache": cache, "rows": n, "total_row": Y_TOT, "unpriced_mt": unpriced, "priced_mt": priced,
             "used_unpriced_mt": tot[13], "todo_rows": (T0, TL), "cover_until": covered, "stock_mt": stock_now,
             "min_days_to_fnd": min_days, "todo_total": T_TOT, "fx_now": fx,
             "local_date": next((r_.get("local_date") for r_ in todo if r_.get("local_date")), ""),
+            "todo_price_by": [r_.pop("_due", None) for r_ in todo] or [None],
             "todo_fx": [r_.get("fx_contract") for r_ in todo] or [None],
             "todo_labels": [(r_["contract"], f"{r_['supplier'].split()[0]} · {r_['total']:,.0f} MT"
                              + (f" @ {r_['premium']:g}" if r_["premium"] is not None else "")) for r_ in todo]
@@ -797,7 +805,7 @@ def write_summary_sheet(wb, detail, *, as_of, title="Corn position", index=0):
     thin = Side(style="thin", color="7F8C9D")
     box = Border(left=thin, right=thin, top=thin, bottom=thin)
     RED, AMBER, NAVY, SLATE = "B3261E", "B26B00", "1F3A5F", "44546A"
-    for col, w in {"A": 44, "B": 23, "C": 12, "D": 12, "E": 14, "F": 14, "G": 15, "H": 12}.items():
+    for col, w in {"A": 58, "B": 23, "C": 12, "D": 12, "E": 14, "F": 14, "G": 15, "H": 13, "I": 12}.items():
         ws.column_dimensions[col].width = w
     ws.sheet_view.showGridLines = False
 
@@ -818,17 +826,17 @@ def write_summary_sheet(wb, detail, *, as_of, title="Corn position", index=0):
         put(r, c, formula, fmt, **kw)
         cache[ws.cell(r, c).coordinate] = c_.get(ref, "")
 
-    ws.merge_cells("A1:H1")
+    ws.merge_cells("A1:I1")
     put(1, 1, f"{title} — {as_of.day} {as_of:%B %Y}", bold=True, size=15, color=NAVY, border=False)
-    ws.merge_cells("A2:H2")
+    ws.merge_cells("A2:I2")
     put(2, 1, f"Details, inputs and the YC table are on the '{SHEET}' tab.", italic=True, size=9, color="666666",
         border=False)
 
-    # four boxes: A, B, C:E, F:H
+    # four boxes: A, B, C:E, F:I
     boxes = [((1, 1), "Not priced yet", "A6", '#,##0" MT"', "A7", RED),
              ((2, 2), "Days left to fix CBOT", "D6", "0", "D7", AMBER),
              ((3, 5), "Cost of each 1 ¢/bu CBOT move", "H6", '#,##0" EGP"', None, NAVY),
-             ((6, 8), "Stock lasts until", "L6", "yyyy-mm-dd", "L7", NAVY)]
+             ((6, 9), "Stock lasts until", "L6", "yyyy-mm-dd", "L7", NAVY)]
     subs = {"A7": f'="of which "&TEXT({d}B6,"#,##0")&" MT already used"',
             "D7": f"={d}D7",
             "L7": f"={d}L7"}
@@ -852,12 +860,12 @@ def write_summary_sheet(wb, detail, *, as_of, title="Corn position", index=0):
     ws.row_dimensions[4].height, ws.row_dimensions[5].height, ws.row_dimensions[6].height = 30, 40, 30
 
     # what to price first
-    ws.merge_cells("A8:H8")
+    ws.merge_cells("A8:I8")
     put(8, 1, "What to price first", bold=True, color="FFFFFF", fill=NAVY, size=12)
     ldate = detail.get("local_date") or ""
     for c, text in enumerate(("Contract", "Why now", "MT to price", "FX (Form 4)", "Own after excl. freight",
                               "Local now excl. transport" + (f" ({ldate[8:10]}/{ldate[5:7]})" if ldate else ""),
-                              "Saving vs local now, EGP/MT", "Days left"), start=1):
+                              "Saving vs local now, EGP/MT", "Price by", "Days left"), start=1):
         put(9, c, text, bold=True, color="FFFFFF", fill=SLATE, align="center", wrap=True)
     ws.row_dimensions[9].height = 46
     t0, tl = detail["todo_rows"]
@@ -876,17 +884,20 @@ def write_summary_sheet(wb, detail, *, as_of, title="Corn position", index=0):
         fml(r, 5, f"={d}K{t}", f"K{t}", "#,##0", fill=band, align="center")
         fml(r, 6, f"={d}L{t}", f"L{t}", "#,##0", fill=band, align="center")
         fml(r, 7, f"={d}M{t}", f"M{t}", "+#,##0;-#,##0;0", bold=True, fill=band, align="center")
-        fml(r, 8, f"={d}P{t}", f"P{t}", "0", bold=True, fill=band, align="center")
+        put(r, 8, f'=IF(ISNUMBER({d}V{t}),{d}V{t},"")', "yyyy-mm-dd", fill=band, align="center")
+        by = detail["todo_price_by"][i]
+        cache[f"H{r}"] = (by - dt.date(1899, 12, 30)).days if by else ""
+        fml(r, 9, f"={d}P{t}", f"P{t}", "0", bold=True, fill=band, align="center")
         ws.row_dimensions[r].height = 22
     tr = 10 + n
     put(tr, 1, "Total", bold=True, color="FFFFFF", fill="000000")
-    for c in (2, 4, 5, 6):
+    for c in (2, 4, 5, 6, 8):
         put(tr, c, None, fill="000000")
     fml(tr, 3, f"={d}D{detail['todo_total']}", f"D{detail['todo_total']}", "#,##0", bold=True, color="FFFFFF",
         fill="000000")
     fml(tr, 7, f"={d}M{detail['todo_total']}", f"M{detail['todo_total']}", "+#,##0;-#,##0;0", bold=True,
         color="FFFFFF", fill="000000", align="center")
-    fml(tr, 8, f"={d}P{detail['todo_total']}", f"P{detail['todo_total']}", "0", bold=True, color="FFFFFF",
+    fml(tr, 9, f"={d}P{detail['todo_total']}", f"P{detail['todo_total']}", "0", bold=True, color="FFFFFF",
         fill="000000", align="center")
     ws.conditional_formatting.add(f"B10:B{tr - 1}", FormulaRule(formula=['ISNUMBER(SEARCH("already used",B10))'],
                                                               font=Font(color=RED, bold=True)))
@@ -894,18 +905,19 @@ def write_summary_sheet(wb, detail, *, as_of, title="Corn position", index=0):
                                                              font=Font(color=RED, bold=True)))
     ws.conditional_formatting.add(f"G10:G{tr - 1}", CellIsRule(operator="greaterThan", formula=["0"],
                                                              font=Font(color="1A7A1A", bold=True)))
-    ws.conditional_formatting.add(f"H10:H{tr - 1}", CellIsRule(operator="lessThanOrEqual", formula=["5"],
+    ws.conditional_formatting.add(f"I10:I{tr - 1}", CellIsRule(operator="lessThanOrEqual", formula=["5"],
                                                              fill=PatternFill("solid", fgColor="F8D7DA")))
-    ws.conditional_formatting.add(f"H10:H{tr - 1}", CellIsRule(operator="between", formula=["6", "10"],
+    ws.conditional_formatting.add(f"I10:I{tr - 1}", CellIsRule(operator="between", formula=["6", "10"],
                                                              fill=PatternFill("solid", fgColor="FFF3CD")))
-    ws.merge_cells(start_row=tr + 1, start_column=1, end_row=tr + 1, end_column=8)
+    ws.merge_cells(start_row=tr + 1, start_column=1, end_row=tr + 1, end_column=9)
     fxn = detail.get("fx_now")
     put(tr + 1, 1, "FX (Form 4) = the contract's recorded Form 4 rate; pending = no Form 4 yet, so FX now"
                    + (f" ({fxn:.4f})" if fxn else "") + " is used. Own after excl. freight = (CBOT now + premium) × 0.3937 × that FX + discharge + clearance. "
                    "Local now excl. transport = the latest local price" + (f" ({ldate})" if ldate else "")
-                   + " without its transport. Saving = local − own after, both without freight. Days left = CBOT "
-                   "trading days to the first notice day.", italic=True, size=9, color="666666", wrap=True, border=False)
-    ws.row_dimensions[tr + 1].height = 40
+                   + " without its transport. Saving = local − own after, both without freight. Price by = the "
+                   "contract's own last pricing date, or first notice day when that comes first; where each date comes from is "
+                   "on the detail tab. Days left = CBOT trading days to it.", italic=True, size=9, color="666666", wrap=True, border=False)
+    ws.row_dimensions[tr + 1].height = 52
     ws.page_setup.orientation = "portrait"
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.page_setup.fitToWidth, ws.page_setup.fitToHeight = 1, 1

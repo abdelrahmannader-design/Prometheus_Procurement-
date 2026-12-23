@@ -134,7 +134,8 @@ def test_v2_sheet(tmp_path):
     assert sm["A5"].value == f"='{SHEET}'!A6" and sc["A5"] == 8500
     assert sc["A6"] == "of which 500 MT already used" and sc["B5"] == 9
     assert sm["A10"].value == "460/20050000  ·  ADM · 2,000 MT @ 180" and sc["C10"] == 500
-    assert sm["H10"].value == f"='{SHEET}'!P{t0}" and sc["H10"] == 9
+    assert sm["I10"].value == f"='{SHEET}'!P{t0}" and sc["I10"] == 9
+    assert f"'{SHEET}'!V{t0}" in sm["H10"].value and sc["H10"] == (dt.date(2026, 11, 30) - dt.date(1899, 12, 30)).days
     assert sc["D10"] == 55.2974 and sc["D11"] == "pending" and sc["F10"] == 14300
     assert sc["E10"] == pytest.approx(cif * 55.2974 + 435) and sc["G10"] == pytest.approx(14300 - sc["E10"])
     assert sm["E9"].value == "Own after excl. freight" and sm["F9"].value == "Local now excl. transport (10/11)"
@@ -249,3 +250,24 @@ def test_tonnes_cleared_by_a_stock_count_are_not_shown_as_stock():
     assert r["received"] - r["used"] == 550
     out = write_position_sheet(openpyxl.Workbook(), [r], as_of=dt.date(2026, 11, 17), fx=53.5, cbot=441, rate=500)
     assert out["stock_mt"] == 550
+
+
+def test_price_by_replaces_the_first_notice_day_and_orders_the_to_do():
+    """A supplier's own last pricing date counts the days left, comes first in the list and names its source."""
+    def row(name, used, by=None):
+        r = {"contract_id": name, "contract": name, "supplier": "ADM", "origin": "BRZ", "total": 1000.0, "received": 1000.0,
+             "used": used, "port": 0.0, "priced": 0.0, "premium": 180.0, "futures": "MAR-27", "fixed_cbot": None,
+             "receiving_date": "2026-12-05", "receiving_end": "", "vessel": "", "shipment": "", "eta": None, "remarks": [], "lots": []}
+        return dict(r, price_by=by) if by else r
+    rows = [row("LATE", 1000.0), row("SOON", 0.0, {"date": dt.date(2027, 1, 4), "basis": "30 days after delivery started"}),
+            row("GONE", 0.0, {"date": dt.date(2026, 12, 20), "basis": "date you entered"})]
+    wb = openpyxl.Workbook()
+    out = write_position_sheet(wb, rows, as_of=dt.date(2026, 12, 23), fx=50.0, cbot=440, rate=500)
+    ws, c = wb[SHEET], out["cache"]
+    t0, tl = out["todo_rows"]
+    assert [ws.cell(r, 2).value for r in range(t0, tl + 1)] == ["GONE", "SOON", "LATE"]
+    # 23, 24, 28, 29, 30, 31 Dec and 4 Jan (25 Dec and 1 Jan are holidays); a date gone by leaves nothing
+    assert [c[f"P{r}"] for r in range(t0, tl + 1)] == [0, 7, 44]
+    assert [ws.cell(r, 24).value for r in range(t0, tl + 1)] == ["date you entered", "30 days after delivery started",
+                                                              "first notice day"]
+    assert c["D7"] == "price by 2026-12-20 · 1,000 MT"

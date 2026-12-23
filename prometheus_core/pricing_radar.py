@@ -1,4 +1,6 @@
-"""Pricing deadline radar: unpriced tonnes against their futures month's First Notice Day.
+"""Pricing deadline radar: unpriced tonnes against their last pricing date.
+
+That date is the supplier's own (prometheus_core.price_by) or, without one, First Notice Day.
 
 A contract priced "198 over DEC" has to be fixed (or rolled to the next month) before December's First
 Notice Day — the last CBOT business day of November. For every open CBOT-based contract with tonnes still
@@ -17,10 +19,11 @@ import re
 
 from .cbot_contract import CONTRACT_MONTHS, contract as _contract, last_trading_day
 from .contracts_position import cbot_holidays
+from .price_by import price_by
 
 MONTHS = {m.upper(): i for i, m in enumerate(calendar.month_abbr) if m}
 CODES = {"F": 1, "G": 2, "H": 3, "J": 4, "K": 5, "M": 6, "N": 7, "Q": 8, "U": 9, "V": 10, "X": 11, "Z": 12}
-LEVELS = (("passed", "First Notice Day reached — price or roll now"), ("red", "2 trading days or fewer"),
+LEVELS = (("passed", "last pricing date reached — price now"), ("red", "2 trading days or fewer"),
           ("amber", "5 trading days or fewer"), ("watch", "10 trading days or fewer"), ("ok", "more than 10 days"))
 LOT_MT = {"CORN": 508.02, "SOYBEAN": 544.31, "WHEAT": 544.31, "SBM": 362.87}   # 4 CBOT contracts
 
@@ -132,10 +135,29 @@ def priced_mt(c):
     return sum(float(l.get("qty_mt") or 0.0) for l in (c.get("pricing_lots") or []) if isinstance(l, dict))
 
 
-def radar(contracts, today=None, quotes=None):
-    """{rows, months, alerts}. rows: one per open contract with unpriced tonnes; months: totals per base and
-    futures month; alerts: (priority, title, action) — High within 5 trading days of First Notice Day or past
-    it, Medium within 10. ``quotes``: {yahoo
+def deadline_key(cid, base, futures):
+    """The key Market desk saves a contract month's deadline under."""
+    return f"{cid}|{base}|{futures}"
+
+
+def contract_deadline(cid, c, today=None, deadlines=None):
+    """price_by for a contract of the book, with its first notice day and any date saved on Market desk
+    (``deadlines``: {deadline_key: ISO date}). Adds "fnd" and "days_left" (trading days, the last one included)."""
+    today, base = _d(today) or dt.date.today(), base_of(c)
+    ym = resolve_month(c.get("futures_month"), base, c.get("delivery_date") or c.get("storage_start") or today)
+    fnd = first_notice_day(*ym) if ym else None
+    out = price_by(c, fnd, (deadlines or {}).get(deadline_key(cid, base, label(*ym))) if ym else None)
+    end = out["date"]
+    if end and out["kind"] == "Deadline":
+        end += dt.timedelta(days=1)            # the last pricing date itself may still be used; first notice day may not
+    out.update(fnd=fnd, days_left=trading_days_left(today, end) if end else None, passed=bool(end and today >= end))
+    return out
+
+
+def radar(contracts, today=None, quotes=None, deadlines=None):
+    """{rows, months, alerts}. rows: one per open contract with unpriced tonnes; months: totals per base,
+    futures month and last pricing date; alerts: (priority, title, action) — High within 5 trading days of that
+    date or past it, Medium within 10. ``deadlines``: dates saved on Market desk. ``quotes``: {yahoo
     symbol: price}, e.g. the stored futures curve, for the spread to the next month."""
     today = _d(today) or dt.date.today()
     quotes = quotes or {}
@@ -160,14 +182,15 @@ def radar(contracts, today=None, quotes=None):
             rows.append(row)
             continue
         y, m = ym
-        fnd, ltd = first_notice_day(y, m), last_trading_day(y, m)
-        days = trading_days_left(today, fnd)
+        by, ltd = contract_deadline(cid, c, today, deadlines), last_trading_day(y, m)
+        fnd, days = by["fnd"], by["days_left"]
         lot = LOT_MT.get(base, 500.0)
         lots = math.ceil(unpriced / lot - 1e-9)
         ny, nm = next_month(base, y, m)
         this_q, next_q = quotes.get(_contract(base, y, m)["symbol"]), quotes.get(_contract(base, ny, nm)["symbol"])
-        row.update(futures=label(y, m), fnd=fnd, last_trading_day=ltd, days_left=days,
-                   level=level_of(days, today >= fnd), lots=lots, lot_mt=lot,
+        row.update(futures=label(y, m), fnd=fnd, deadline=by["date"], deadline_kind=by["kind"], basis=by["basis"],
+                   missing=by["missing"], last_trading_day=ltd, days_left=days,
+                   level=level_of(days, by["passed"]), lots=lots, lot_mt=lot,
                    per_day=(math.ceil(lots / days) if days else lots), next_futures=label(ny, nm),
                    spread=(next_q - this_q) if this_q is not None and next_q is not None else None)
         rows.append(row)
@@ -177,8 +200,9 @@ def radar(contracts, today=None, quotes=None):
     for r in rows:
         if not r.get("futures"):
             continue
-        g = months.setdefault((r["base"], r["futures"]), {
+        g = months.setdefault((r["base"], r["futures"], r["deadline"], r["deadline_kind"]), {
             "base": r["base"], "futures": r["futures"], "fnd": r["fnd"], "days_left": r["days_left"],
+            "deadline": r["deadline"], "deadline_kind": r["deadline_kind"],
             "level": r["level"], "unpriced": 0.0, "contracts": 0, "next_futures": r["next_futures"],
             "spread": r["spread"], "lot_mt": r["lot_mt"]})
         g["unpriced"] += r["unpriced"]
@@ -187,24 +211,27 @@ def radar(contracts, today=None, quotes=None):
         g["lots"] = math.ceil(g["unpriced"] / g["lot_mt"] - 1e-9)
         g["per_day"] = math.ceil(g["lots"] / g["days_left"]) if g["days_left"] else g["lots"]
     alerts = []
-    for g in sorted(months.values(), key=lambda g: g["fnd"]):
+    for g in sorted(months.values(), key=lambda g: g["deadline"]):
         if g["level"] not in ("passed", "red", "amber", "watch"):
             continue
-        when = f"{g['fnd']:%a %d %b}"
+        when, own = f"{g['deadline']:%a %d %b}", g["deadline_kind"] == "Deadline"
+        what = "the last pricing date" if own else "First Notice Day"
         spread = f" · {g['next_futures']} is {g['spread']:+.2f} vs {g['futures']}" if g["spread"] is not None else ""
         title = (f"{g['unpriced']:,.0f} MT {g['base']} unpriced on {g['futures']} ({g['contracts']} contract"
                  f"{'s' if g['contracts'] != 1 else ''}) — "
-                 + (f"First Notice Day {when} has passed" if g["level"] == "passed"
-                    else f"{g['days_left']} trading day{'s' if g['days_left'] != 1 else ''} to First Notice Day ({when})"))
+                 + (f"{what[0].upper()}{what[1:]} {when} has passed" if g["level"] == "passed"
+                    else f"{g['days_left']} trading day{'s' if g['days_left'] != 1 else ''} to {what} ({when})"))
         action = ((f"Price ≈ {g['per_day']} lot(s) of {g['lot_mt']:,.0f} MT a day ({g['lots']} lots in all), "
-                   f"or roll to {g['next_futures']} with the supplier" if g["level"] != "passed"
-                   else f"Price or roll to {g['next_futures']} now") + spread)
+                   + ("or agree a later date with the supplier" if own else
+                      f"or roll to {g['next_futures']} with the supplier") if g["level"] != "passed"
+                   else "Price now, or agree a later date with the supplier" if own
+                   else f"Price or roll to {g['next_futures']} now") + ("" if own else spread))
         alerts.append(("High" if g["level"] in ("passed", "red", "amber") else "Medium", title, action))
     for r in rows:
         if r["level"] == "no month":
             alerts.append(("Medium", f"{r['contract']}: {r['unpriced']:,.0f} MT unpriced with no futures month",
                            "Set the contract's Futures month so its pricing deadline is tracked"))
-    return {"rows": rows, "months": sorted(months.values(), key=lambda g: g["fnd"]), "alerts": alerts}
+    return {"rows": rows, "months": sorted(months.values(), key=lambda g: g["deadline"]), "alerts": alerts}
 
 
 def quote_for_contract(c, curve_rows=None, front=None, today=None):
