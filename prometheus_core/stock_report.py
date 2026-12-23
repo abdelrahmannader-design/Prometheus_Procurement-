@@ -27,6 +27,9 @@ MATERIALS = [  # (pattern, app commodity key, label); most specific first
 SITES = ("Nobaria", "Saaf")
 FIELDS = ("stock", "actual", "days", "forecast", "days_forecast")
 _NUM = re.compile(r"^-?[\d,]*\.?\d+$")
+_ORIGINS = (("USA", r"\busa?\b|\bu\.s\.a?|americ"), ("UKR", r"\bukr|ukrain"), ("ARG", r"\barg"), ("BRZ", r"\bbr[az]"),
+            ("ROM", r"\brom"), ("RUS", r"\brus"))
+MAIN_ORIGIN = {"CORN-BRZ": "BRZ"}     # the origin a stored key stands for; other origins are kept apart
 
 
 def _num(tok):
@@ -44,6 +47,11 @@ def _material(tok):
         if re.search(pat, t, re.I):
             return key, name, t
     return None
+
+
+def _origin(raw):
+    """'Yellow Corn (USA)' → 'USA'; a name without an origin → ''."""
+    return next((code for code, pat in _ORIGINS if re.search(pat, str(raw or ""), re.I)), "")
 
 
 def read_report(text):
@@ -70,7 +78,11 @@ def read_report(text):
             key, name, raw = mat
             sites = {s: dict(zip(FIELDS, figs[k * 5:(k + 1) * 5])) for k, s in enumerate(SITES)}
             total = dict(zip(FIELDS, figs[10:15]))
-            rows.append({"key": key, "label": name, "name": raw, "sites": sites, "total": total, "figures": figs})
+            if len(figs) < 15 and figs[0] and figs[-5] == figs[0] and total.get("stock") != figs[0]:
+                # Empty Saaf cells were dropped by the paste: the last five figures are the total.
+                sites["Saaf"], total = dict.fromkeys(FIELDS), dict(zip(FIELDS, figs[-5:]))
+            rows.append({"key": key, "label": name, "name": raw, "sites": sites, "total": total, "figures": figs,
+                         "origin": _origin(raw)})
             parts = [sites[s]["stock"] for s in SITES]
             if None not in parts and total.get("stock") is not None and abs(sum(parts) - total["stock"]) > 2:
                 notes.append(f"{raw}: Nobaria + Saaf = {sum(parts):,.0f} but the total says {total['stock']:,.0f}")
@@ -80,6 +92,32 @@ def read_report(text):
 
 def _base(key):
     return str(key or "").upper().split("-")[0]
+
+
+def _merge(rows):
+    """One row per app key. Rows of the same key are added up (soybean meal 46% and 44%), except that another
+    origin than the key's own (USA corn next to the Brazilian contracts' corn) stays a separate row marked
+    ``apart``: it must neither replace nor swell the stock of the contracts. Returns (rows, notes)."""
+    out, notes, at = [], [], {}
+    for r in rows:
+        key, main = r["key"], MAIN_ORIGIN.get(r["key"])
+        org = r.get("origin") or ""
+        if main and org and org != main and any(
+                x["key"] == key and (x.get("origin") or main) == main for x in rows):
+            stock = r["total"].get("stock")
+            out.append({**r, "key": f"{_base(key)}-{org}", "label": f"{r['label']} ({org})", "apart": True})
+            notes.append(f"{r['name']}: {stock or 0:,.0f} MT is kept apart, not counted in the contracts' stock")
+            continue
+        if key not in at:
+            at[key] = len(out)
+            out.append(r)
+            continue
+        a = out[at[key]]
+        add = lambda p, q: {k: None if p.get(k) is None and q.get(k) is None else (p.get(k) or 0) + (q.get(k) or 0)
+                            for k in ("stock", "actual", "forecast")}
+        out[at[key]] = {**a, "name": f"{a['name']} + {r['name']}", "total": add(a["total"], r["total"]),
+                        "sites": {s: add(a["sites"][s], r["sites"][s]) for s in SITES}}
+    return out, notes
 
 
 def plan(report, state, date=None):
@@ -93,20 +131,23 @@ def plan(report, state, date=None):
         {str(c.get("commodity") or "").upper() for c in (state.get("contracts", {}) or {}).values()} | \
         set((state.get("commodities", {}) or {}).keys())
     lines = []
-    for r in report.get("rows", []):
+    rows, apart_notes = _merge(report.get("rows", []))
+    for r in rows:
         key, total = r["key"], r["total"]
         stock = total.get("stock")
         if stock is None:
             stock = sum(r["sites"][s]["stock"] or 0 for s in SITES)
         actual = total.get("actual")
         days = stock / actual if actual else None
-        tracked = key in known or any(_base(k) == _base(key) for k in known)
+        tracked = not r.get("apart") and (key in known or any(_base(k) == _base(key) for k in known))
         aliases = sorted({str(e.get("commodity") or "").upper() for e in log
                           if e.get("is_adjustment") and _base(e.get("commodity")) == _base(key)} - {key})
         counts = [(key, float(stock))] + [(a, 0.0) for a in aliases] if tracked else []
         rate = sum(float(v or 0) for k, v in rates.items() if _base(k) == _base(key)) or None
         alert = None
-        if days is not None and days < 7:
+        if r.get("apart"):
+            pass
+        elif days is not None and days < 7:
             alert = ("High", f"{r['label']}: {days:.0f} days of supply ({stock:,.0f} MT at {actual:,.0f} MT/day)")
         elif days is not None and days < 14:
             alert = ("Medium", f"{r['label']}: {days:.0f} days of supply ({stock:,.0f} MT at {actual:,.0f} MT/day)")
@@ -114,7 +155,7 @@ def plan(report, state, date=None):
                       "nobaria": r["sites"]["Nobaria"]["stock"], "saaf": r["sites"]["Saaf"]["stock"],
                       "actual": actual, "forecast": sum((r["sites"][s].get("forecast") or 0) for s in SITES) or None,
                       "days": days, "rate": rate, "tracked": tracked, "counts": counts, "alert": alert})
-    return {"date": date, "lines": lines, "notes": list(report.get("notes") or [])}
+    return {"date": date, "lines": lines, "notes": list(report.get("notes") or []) + apart_notes}
 
 
 def apply(state, p, set_counts=True, set_rates=False, stamp="", note_source="stock report"):

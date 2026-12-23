@@ -51,3 +51,37 @@ def test_plan_and_apply_counts_and_rates():
     assert "Nobaria 1,243 + Saaf 352 MT" in sbm[0]["note"]
     assert state["consumption"]["CORN-BRZ"] == 490.0 and state["consumption"]["SBM"] == 258.0
     assert state["stock_reports"][-1]["date"] == "2026-11-23" and len(state["stock_reports"][-1]["lines"]) == 6
+
+
+TWO_CORN = "\n".join("\t".join(r) for r in [
+    ["Raw Material", "05/03/2030"],
+    ["Yellow Corn (BRZ)", "5000", "400", "13", "400", "13", "1000", "100", "10", "100", "10", "6000", "500", "12", "500", "12"],
+    ["Yellow Corn (USA)", "300", "0", "#DIV/0!", "10", "30", "", "50", "0", "#DIV/0!", "300", "50", "6", "10", "30"],
+    ["Soybean Meal 46%", "900", "90", "10", "90", "10", "100", "10", "10", "10", "10", "1000", "100", "10", "100", "10"],
+    ["Soybean Meal 44%", "40", "4", "10", "4", "10", "10", "1", "10", "1", "10", "50", "5", "10", "5", "10"]])
+
+
+def test_corn_of_another_origin_never_replaces_the_contracts_stock():
+    state = {"consumption": {"CORN": 500.0, "SBM": 100.0}, "consumption_log": []}
+    p = plan(read_report(TWO_CORN), state)
+    by = {l["key"]: l for l in p["lines"]}
+    assert by["CORN-BRZ"]["stock"] == 6000 and by["CORN-BRZ"]["counts"] == [("CORN-BRZ", 6000.0)]
+    assert by["CORN-USA"]["stock"] == 300 and not by["CORN-USA"]["tracked"] and by["CORN-USA"]["counts"] == []
+    assert any("USA" in n and "300" in n for n in p["notes"])
+    apply(state, p, set_rates=True)
+    corn = [e for e in state["consumption_log"] if e["commodity"].startswith("CORN")]
+    assert [e["adjusted_qty"] for e in corn] == [6000.0]
+    assert state["consumption"]["CORN"] == 500
+
+
+def test_two_grades_of_one_material_are_added_up():
+    p = plan(read_report(TWO_CORN), {"consumption": {"SBM": 100.0}})
+    sbm = [l for l in p["lines"] if l["key"] == "SBM"]
+    assert len(sbm) == 1 and sbm[0]["stock"] == 1050 and sbm[0]["actual"] == 105 and sbm[0]["nobaria"] == 940
+
+
+def test_corn_of_another_origin_alone_is_still_the_corn_stock():
+    text = "\n".join(x for x in TWO_CORN.splitlines() if "BRZ" not in x)
+    p = plan(read_report(text), {"consumption": {"CORN": 500.0}})
+    corn = [l for l in p["lines"] if l["key"].startswith("CORN")]
+    assert len(corn) == 1 and corn[0]["stock"] == 300 and corn[0]["tracked"]

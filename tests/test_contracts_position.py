@@ -232,3 +232,12 @@ def test_delivery_text_shows_the_receiving_period():
     assert delivery_text(r) == "PHILIPPAKOS · received 2026-11-02 → 2026-11-19"
     assert delivery_text(dict(r, receiving_end="")) == "PHILIPPAKOS · received 2026-11-02 → end not entered"
     assert delivery_text(dict(r, receiving_date="", shipment="December delivery")) == "PHILIPPAKOS · December delivery"
+
+
+@pytest.mark.parametrize("month,text", [("MAR-27", "Mar (H)"), ("DEC-26", "Dec (Z)")])
+def test_deadline_box_names_the_month_of_the_contract_due_first(month, text):
+    row = {**_open("C1", "TEST-1", qty=1000.0), "futures": month}
+    wb = openpyxl.Workbook()
+    write_position_sheet(wb, position_rows([row]), as_of=dt.date(2026, 11, 17), fx=53.5, cbot=441, rate=500)
+    texts = [c.value for r in wb[SHEET].iter_rows(max_row=8) for c in r if isinstance(c.value, str)]
+    assert f"Days left to fix CBOT on {text}" in texts

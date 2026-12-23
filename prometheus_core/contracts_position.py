@@ -114,6 +114,10 @@ def position_rows(open_rows, base="CORN", receipts=None, lots=None, final_cif=No
     return rows
 
 
+MONTH_OF_CODE = dict(zip("FGHJKMNQUVXZ", ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                                          "Nov", "Dec")))
+
+
 def closed_rows(contracts, base="CORN", closed_dates=None, lots=None, as_of=None, closed_days=15, factor=0.3937):
     """Rows for contracts closed in the last ``closed_days`` days, from the management model's contracts.
 
@@ -692,12 +696,15 @@ def write_position_sheet(wb, rows, *, as_of, factor=0.3937, fx=None, cbot=None, 
 
     # ── headline boxes (rows 5–7) ──
     fnd_min = min((r["_fnd"] for r in todo if r["_fnd"]), default=None)
+    first_due = min((r for r in todo if r["_fnd"]), key=lambda r: r["_fnd"], default=None)
+    due_code = month_code(first_due["futures"]) if first_due else ""
+    due_txt = "Days left to fix CBOT" + (f" on {MONTH_OF_CODE[due_code]} ({due_code})" if due_code in MONTH_OF_CODE else "")
     boxes = [
         ((1, 1), "Not priced yet", f"={UNP}", unpriced, '#,##0" MT"',
          f'="of "&TEXT(D{Y_TOT},"#,##0")&" MT contracted"', f"of {tot[4]:,.0f} MT contracted", RED),
         ((2, 3), "Already used, not priced", f"=M{Y_TOT}", tot[13], '#,##0" MT"',
          None, "used before its CBOT was fixed: price these first", RED),
-        ((4, 7), "Days left to fix CBOT on Dec (Z)", f"=P{T_TOT}", min_days, "0",
+        ((4, 7), due_txt, f"=P{T_TOT}", min_days, "0",
          f'=IF(COUNT(V{T0}:V{TL})=0,"",\"first notice day \"&TEXT(MIN(V{T0}:V{TL}),"yyyy-mm-dd"))',
          f"first notice day {fnd_min.isoformat()}" if fnd_min else "", AMBER),
         ((8, 11), "Cost of each 1 ¢/bu CBOT move", f"=O{T_TOT}", cent_egp, '#,##0" EGP"',
