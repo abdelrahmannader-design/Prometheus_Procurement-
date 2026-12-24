@@ -70,7 +70,6 @@ WORDS = [
     ("Still to price", "Tonnes we have bought but whose CBOT price is not fixed yet. Their cost moves with the market."),
     ("Pricing date", "The last day to fix the price. An estimated date is first notice day, when that CBOT month starts "
                      "to expire. Check the real deadline with the supplier and enter it in Market desk, Portfolio."),
-    ("Equal to local", "The CBOT price at which the import costs the same as buying local. Below it, the import is cheaper."),
     ("Contract month", "The delivery month of the CBOT contract, for example MAR-27. Each month has its own price."),
     ("Signals", "Nine public indicators such as crop reports, fund activity and price trend. Each one votes up, down or "
                 "neutral and the stronger side gives the direction. It is a guide and not a forecast."),
@@ -262,16 +261,13 @@ def step(board, model):
     mt, d = board.get("unpriced") or 0.0, verdict(board)[0]
     if mt <= 0.5:
         return "No action needed."
-    plans = [r for r in model.get("contracts") or [] if r["base"] == board["base"]]
-    if plans:
-        urgent = sum(r["week_mt"] for r in plans if r["action"] == "urgent")
-        week = sum(r["week_mt"] for r in plans if r["action"] in ("all", "part"))
-        parts = ([f"Urgent: price or roll {tonnes(urgent)} today."] if urgent else []) + ([f"Price about {tonnes(week)} this week."] if week else [])
-        return " ".join(parts or ["Wait this week." if any(r["action"] == "wait" for r in plans) else "Some data is missing."]) + " See the contract plan."
-    dl = next((r for r in model.get("deadlines") or [] if r["base"] == board["base"]), None)
-    if dl and dl["days"] is not None and dl["days"] <= 0:
+    due = [r for r in model.get("deadlines") or [] if r["base"] == board["base"] and r["days"] is not None]
+    dl = min(due, key=lambda r: r["days"], default=None)
+    if dl:                                             # several contracts can share the first date
+        dl = dict(dl, mt=sum(r["mt"] for r in due if (r["days"], r["month"]) == (dl["days"], dl["month"])))
+    if dl and dl["days"] <= 0:
         return f"Urgent: the date for {tonnes(dl['mt'])} ({dl['month']}) has been reached. Price it or roll it now."
-    if dl and dl["days"] is not None and dl["days"] <= 14:
+    if dl and dl["days"] <= 14:
         return f"Decide now on {tonnes(dl['mt'])} ({dl['month']}). Only {dl['days']} days left."
     if d > 0:
         return "Consider pricing part of it now and set a maximum price for the rest."
@@ -321,7 +317,6 @@ def facts(model):
         out["boards"][b["base"]] = {"direction": verdict(b)[0], "price": _num(b.get("price")), "contract": b.get("contract") or "",
                                     "unpriced": round(b.get("unpriced") or 0.0, 1), "wasde": (b.get("balance") or {}).get("date") or "",
                                     "days": [round(a["now"], 1) for a in s["areas"]] if s else []}
-    out["contracts"] = {r["id"]: {"ref": r["ref"], "action": r["action"], "title": r["title"]} for r in model.get("contracts") or []}
     return out
 
 
@@ -349,13 +344,6 @@ def changes(prev, model):
         diff = z["unpriced"] - (a.get("unpriced") or 0.0)
         if abs(diff) >= 1:
             out.append((0, f"{name}: {tonnes(abs(diff))} " + ("less" if diff < 0 else "more") + f" to price than before (now {tonnes(z['unpriced'])})."))
-    order = {"urgent": 0, "all": 1, "part": 2, "wait": 3}
-    moved = [(order.get(z["action"], 4), z) for i, z in now["contracts"].items()
-             if (prev.get("contracts") or {}).get(i) and prev["contracts"][i]["action"] != z["action"]]
-    moved.sort(key=lambda x: (x[0], x[1]["ref"]))
-    out += [(0, f"{z['ref']}: the plan is now \"{z['title']}\".") for _o, z in moved[:3]]
-    if len(moved) > 3:
-        out.append((0, f"The plan also changed for {len(moved) - 3} more contract{'s' if len(moved) > 4 else ''}."))
     if prev.get("fx") and now["fx"]:
         pct = (now["fx"] / prev["fx"] - 1) * 100
         if abs(pct) >= 0.5:
@@ -393,12 +381,6 @@ def headline(model):
                      + (f" There is no clear direction for {_join(NAMES[b['base']].lower() for b in rest)}." if rest else ""))
     else:
         lines.append("The signals show no clear direction" + (" for what we still have to price." if held else "."))
-    todo = [r for r in model.get("contracts") or [] if r["week_mt"] > 0]
-    if todo:
-        lines.append(f"This week's plan: price about {tonnes(sum(r['week_mt'] for r in todo))} on {len(todo)} contract{'s' if len(todo) > 1 else ''}. "
-                     "The next page shows each one.")
-    elif held and model.get("contracts"):
-        lines.append("This week's plan: wait, unless CBOT reaches one of the limits on the next page.")
     coming = dates(model, 40)
     price = next((r for r in coming if r["kind"] == "price"), None)
     if price:
@@ -437,8 +419,6 @@ def warnings(model):
              (not _day(b.get("quote_date")) or (today - _day(b["quote_date"])).days > 4)]
     if stale:
         out.append("The CBOT price is old for " + _join(NAMES[b["base"]].lower() for b in stale) + ". Check it before deciding.")
-    if "contracts" in model and model["contracts"] is None:
-        out.append("The plan for each contract could not be made. The error log has the reason.")
     nomonth = sum(r["mt"] for r in model.get("deadlines") or [] if r["date"] is None)
     if nomonth > 0.5:
         out.append(f"{tonnes(nomonth)} have no contract month entered, so their pricing date is unknown.")
@@ -466,7 +446,7 @@ def compose(model, previous=None):
         pages.append({"base": b["base"], "name": NAMES[b["base"]], "board": b, "verdict": verdict(b), "reasons": voted, "neutral": neutral,
                       "supply": s, "supply_text": supply_text(s, b["base"]) if s else "", "news": news(b, model), "step": step(b, model),
                       "week": move(b, 5), "month": move(b, 21)})
-    return {"contracts": model.get("contracts") or [], "today": model["today"], "generated": model.get("generated") or "", "headline": headline(model), "pages": pages,
+    return {"today": model["today"], "generated": model.get("generated") or "", "headline": headline(model), "pages": pages,
             "changes": changes(previous, model), "previous_date": (previous or {}).get("date"), "dates": dates(model),
             "warnings": warnings(model), "sources": model.get("sources") or [], "fx": model.get("fx") or {}}
 
@@ -652,37 +632,6 @@ def write_pdf(brief, dest):
             y = para(x, y - 11.5, why, R - x, 8.5, color=soft) - 3.5
     if not brief["dates"]:
         y = para(L, y, "No pricing dates or major reports in the coming weeks.", R - L, 10, color=soft)
-
-    # ── the plan of every contract ──
-    if brief["contracts"]:
-        y = page("When to price each contract", f"{len(brief['contracts'])} open", "A plan based on the pricing date, the market signals and our break-even. It is not a forecast.")
-        tone_of = {"urgent": 1, "all": 1, "part": 1}
-        for r in brief["contracts"]:
-            facts = [f"{tonnes(r['mt'])} of {NAMES[r['base']].lower()} still open"]
-            if r.get("date"):
-                facts.append(f"{r['month']}, price by {date_text(r['date'], today)}" + (" (estimated)" if r.get("kind") != "Deadline" else ""))
-            if r.get("price"):
-                facts.append(f"CBOT now {r['price']:,.2f}")
-            if r.get("breakeven"):
-                facts.append(f"equal to local at {r['breakeven']:,.2f}")
-            lim = r["limits"]
-            limits = (f"For the rest: buy at {lim[0]['level']:,.2f} or {lim[1]['level']:,.2f} if CBOT falls. Price all of it if CBOT rises to {lim[-1]['level']:,.2f}." if lim and r["week_mt"] else "")
-            why = r.get("reason") or ""
-            texts = [(r["when"], 9.8, ink), (limits, 9.8, ink), (("Why: " + why) if why else "", 9, soft)]
-            texts = [t for t in texts if t[0]]
-            h = 34 + sum(tall(t, R - L, z) for t, z, _c in texts) + 12
-            y = room(y, h)
-            put(L, y, r["ref"], 11.5, True)
-            hot = tone_of.get(r["action"], 0)
-            w = c.stringWidth(tx(r["title"]), "Helvetica-Bold", 9.5) + 18
-            c.setFillColor(tone_bg[1] if r["action"] == "urgent" else H("#E3ECFB") if hot else tone_bg[0])
-            c.roundRect(R - w, y - 5.5, w, 18, 9, fill=1, stroke=0)
-            put(R - w + 9, y, r["title"], 9.5, True, tone_ink[1] if r["action"] == "urgent" else navy if hot else soft)
-            y = para(L, y - 15, "  |  ".join(facts), R - L, 8.8, color=soft) - 2
-            for t, z, col in texts:
-                y = para(L, y, t, R - L, z, color=col)
-            c.setStrokeColor(line); c.setLineWidth(.5); c.line(L, y + 4, R, y + 4)
-            y -= 12
 
     # ── one page per commodity ──
     for p in brief["pages"]:

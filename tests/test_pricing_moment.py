@@ -147,13 +147,18 @@ class Numbers(unittest.TestCase):
         self.assertIsNone(pm.replay([(dt.date(2027, 1, 1), 1.0, "M")] * 50))
 
 
-class InTheBrief(unittest.TestCase):
-    def test_changed_plan_is_reported(self):
+class NotInTheBrief(unittest.TestCase):
+    def test_the_brief_leaves_the_plans_out(self):
         row = pm.advise(item(), board("UP", 4), TODAY)
-        model = dict(today=TODAY, generated="", boards=[], contracts=[row], fx={})
-        old = brief.facts(dict(model, contracts=[dict(row, action="wait", title="Wait this week")]))
-        old["boards"] = {"CORN": {}}
-        self.assertIn(row["title"], " ".join(t for _x, t in brief.changes(old, model)))
+        due = [dict(base="CORN", mt=q, month="MAR-27", date=TODAY + dt.timedelta(days=n), days=n, kind="Deadline")
+               for q, n in ((1000.0, 11), (3000.0, 11), (4000.0, 28))]
+        corn = dict(base="CORN", unpriced=8000.0, price=447.25, factor=0.3937, signals=[], bias="NEUTRAL", score=0)
+        model = dict(today=TODAY, generated="", boards=[corn], contracts=[row], deadlines=due, fx={})
+        text = repr(brief.compose(model, brief.facts(model)))
+        self.assertNotIn(row["ref"], text)
+        self.assertNotIn("plan", text)
+        self.assertNotIn("next page", text)
+        self.assertEqual(brief.step(corn, model), "Decide now on 4,000 MT (MAR-27). Only 11 days left.")
 
 
 if __name__ == "__main__":
